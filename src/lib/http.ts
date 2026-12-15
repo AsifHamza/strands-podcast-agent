@@ -5,7 +5,7 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 // whoever calls the API. These helpers keep every hop on https, bound the time
 // spent and cap the number of bytes read.
 
-export const MAX_REDIRECTS = 5
+export const MAX_REDIRECTS = 10
 
 export function requireHttps(url: string): URL {
   let parsed: URL
