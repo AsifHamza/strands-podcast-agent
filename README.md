@@ -17,7 +17,7 @@ A TypeScript [Strands Agents](https://strandsagents.com/) agent that runs on AWS
 
 - Node.js 22 or later locally. The Lambda functions run on `nodejs26.x`.
 - AWS SAM CLI 1.173.0 or later, the first release that supports `nodejs26.x`. Docker is not needed: the functions are bundled with esbuild.
-- Amazon Bedrock access to the model. The default is Anthropic Claude Sonnet 4.6 through its global cross-Region inference profile, `global.anthropic.claude-sonnet-4-6`. Bedrock enables serverless models by default, but Anthropic models need a one-time use case form. Send one prompt to the model in the Bedrock console playground before you deploy, as a user with AWS Marketplace permissions. That submits the form if needed and completes the model's AWS Marketplace subscription, which the Lambda roles are not allowed to do.
+- Amazon Bedrock access to the model. The default is Anthropic Claude Sonnet 4.6 through its global cross-Region inference profile, `global.anthropic.claude-sonnet-4-6`. If the model is already in use in your account, there is nothing to do. If it has never been used there, send one prompt to it in the Bedrock console playground first, as a user with AWS Marketplace permissions. That completes Anthropic's one-time use case form and the model's AWS Marketplace subscription, which the Lambda roles are not allowed to do. Without it, the first job fails with an `AccessDeniedException` that mentions `aws-marketplace` in its `errorInfo`.
 - A Region where Amazon Transcribe and the model's global inference profile are both available.
 
 ## Deploy
@@ -32,6 +32,21 @@ sam deploy --guided
 
 `npm run build` runs `sam build` through npm so that SAM finds the esbuild in `node_modules`. Plain `sam build` works too if esbuild is on your PATH.
 
+Answers for the `sam deploy --guided` prompts:
+
+- **Stack name:** for example `strands-podcast-agent`.
+- **AWS Region:** one where Amazon Transcribe and the model's global inference profile are both available, for example `us-east-1` or `us-west-2`.
+- **Parameters:** press Enter to keep the defaults in the table below.
+- **"SubmitFunction has no authentication. Is this okay?"** and the same question for StatusFunction: answer `y`. The deploy stops if you answer no.
+- **Allow SAM CLI IAM role creation:** `Y`.
+- **Save arguments to configuration file:** `Y`. Later deploys are then just `sam deploy`. The file, `samconfig.toml`, is git-ignored.
+
+When the deploy finishes, list the outputs. The examples below use `ApiUrl` and `AudioBucketName`.
+
+```bash
+sam list stack-outputs --stack-name strands-podcast-agent
+```
+
 Parameters:
 
 | Parameter | Default | Meaning |
@@ -43,29 +58,55 @@ Parameters:
 
 ## Test
 
+Use a short episode: Transcribe charges by the minute of audio.
+
 ```bash
 API=<ApiUrl output>
 curl -s -X POST "$API/jobs" -H 'content-type: application/json' \
   -d '{"feedUrl":"https://<a feed you have rights to>","request":"Transcribe the latest episode"}'
+# {"jobId":"...","status":"PENDING"}
 
-curl -s "$API/jobs/<jobId>"   # PENDING -> RUNNING -> COMPLETE or FAILED
+JOB=<jobId>
+while true; do curl -s "$API/jobs/$JOB"; echo; sleep 30; done   # Ctrl-C to stop
 ```
 
-A COMPLETE job has `summary`, `truncated` (true if the transcript was cut to fit the model) and `transcriptKey`, the S3 key of the Transcribe output.
-
-Test the failure path too:
-
-- A feed URL that returns 404. The tool error goes back to the agent, the agent replies without starting a job, and the job goes FAILED with the agent's reply in `errorInfo`.
-- An audio URL that is http, or that redirects to http. The download tool refuses it.
-- An episode larger than `MaxAudioMegabytes`. The download stops and the job goes FAILED.
-
-Run just the agent step locally, with your own AWS credentials:
+The status goes PENDING, RUNNING, then COMPLETE or FAILED. A short episode takes a few minutes. A COMPLETE job has `summary`, `truncated` (true if the transcript was cut to fit the model) and `transcriptKey`, the S3 key of the Transcribe output. To read the transcript (needs `jq`):
 
 ```bash
-AUDIO_BUCKET=<AudioBucketName output> FEED_URL=https://... npm run local
+aws s3 cp "s3://<AudioBucketName output>/transcripts/$JOB.json" - | jq -r '.results.transcripts[0].transcript' | head
 ```
 
-Set `MODEL_ID` to choose the model. Without it the SDK uses its default, `global.anthropic.claude-sonnet-4-6`.
+Each job is a Step Functions execution named after its `jobId`. The execution graph in the Step Functions console is the quickest way to see where a job stopped.
+
+### Failure paths
+
+| Test | How | Expected |
+| --- | --- | --- |
+| Bad input | POST `{"feedUrl":"http://example.com/feed.xml"}`, or a body of `null` | `400` straight away, no job created |
+| Feed returns 404 | POST any https feed URL that returns 404 | FAILED. The tool error goes back to the agent, the agent replies without starting a job, and its reply is in `errorInfo`. |
+| Episode too large | `sam deploy --parameter-overrides MaxAudioMegabytes=1`, then submit a normal feed | FAILED during the download |
+| Throttling | The loop below | Some requests return `429` |
+
+```bash
+for i in $(seq 10); do
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/jobs" -H 'content-type: application/json' -d '{}'
+done
+```
+
+The empty body gets a `400` from the Submit Lambda, so the throttling test starts no jobs. After the size test, run `sam deploy --parameter-overrides MaxAudioMegabytes=500` to restore the limit.
+
+The download tool also refuses audio URLs that are http or that redirect to http. Testing that live needs a feed whose audio URL redirects to http, so the unit test `fetchHttps refuses a redirect to http before requesting it` covers it instead.
+
+### Run just the agent step locally
+
+This runs the agent on your machine with your own AWS credentials, against the deployed bucket. It prints what the agent said and the Transcribe job name.
+
+```bash
+AWS_REGION=<region> AUDIO_BUCKET=<AudioBucketName output> FEED_URL=https://... \
+MODEL_ID=global.anthropic.claude-sonnet-4-6 npm run local
+```
+
+`AWS_REGION` is needed unless your AWS profile sets a Region. Without `MODEL_ID` the SDK uses its default, which is also `global.anthropic.claude-sonnet-4-6`.
 
 ## Limits
 
@@ -85,7 +126,7 @@ Empty the bucket first, because CloudFormation can't delete a bucket that still 
 
 ```bash
 aws s3 rm "s3://<AudioBucketName output>" --recursive
-sam delete
+sam delete --stack-name strands-podcast-agent
 ```
 
 ## Security
