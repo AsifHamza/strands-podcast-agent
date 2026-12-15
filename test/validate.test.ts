@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseSubmitBody, isJobId, DEFAULT_REQUEST, MAX_REQUEST_CHARS } from '../src/lib/validate.js'
+import { parseSubmitBody, requestBody, isJobId, DEFAULT_REQUEST, MAX_REQUEST_CHARS } from '../src/lib/validate.js'
+
+test('requestBody decodes a base64 body and passes plain ones through', () => {
+  const json = '{"feedUrl":"https://example.com/feed"}'
+  assert.equal(requestBody({ body: Buffer.from(json).toString('base64'), isBase64Encoded: true }), json)
+  assert.equal(requestBody({ body: json, isBase64Encoded: false }), json)
+  assert.equal(requestBody({ isBase64Encoded: true }), undefined)
+})
 
 const errorOf = (body: string | undefined) => {
   const parsed = parseSubmitBody(body)

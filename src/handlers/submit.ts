@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb'
 import { SFNClient, StartExecutionCommand } from '@aws-sdk/client-sfn'
-import { parseSubmitBody } from '../lib/validate.js'
+import { parseSubmitBody, requestBody } from '../lib/validate.js'
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const sfn = new SFNClient({})
@@ -13,7 +13,7 @@ const TTL_DAYS = 7
 
 // POST /jobs  { "feedUrl": "https://...", "request": "Transcribe the latest episode" }
 export const handler = async (event: APIGatewayProxyEventV2): Promise<APIGatewayProxyResultV2> => {
-  const parsed = parseSubmitBody(event.body)
+  const parsed = parseSubmitBody(requestBody(event))
   if (!parsed.ok) return json(400, { error: parsed.error })
 
   const jobId = randomUUID()

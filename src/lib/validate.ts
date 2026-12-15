@@ -7,6 +7,13 @@ export const DEFAULT_REQUEST = 'Transcribe the latest episode of this podcast.'
 export type SubmitInput = { feedUrl: string; request: string }
 type Parsed = { ok: true; value: SubmitInput } | { ok: false; error: string }
 
+// An HTTP API base64-encodes bodies whose content-type it doesn't treat as text,
+// for example curl -d without a header (application/x-www-form-urlencoded).
+export function requestBody(event: { body?: string; isBase64Encoded?: boolean }): string | undefined {
+  if (event.body === undefined || !event.isBase64Encoded) return event.body
+  return Buffer.from(event.body, 'base64').toString('utf8')
+}
+
 export function parseSubmitBody(body: string | undefined): Parsed {
   let data: unknown
   try {

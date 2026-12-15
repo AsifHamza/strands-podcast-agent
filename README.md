@@ -88,12 +88,11 @@ Each job is a Step Functions execution named after its `jobId`. The execution gr
 | Throttling | The loop below | Some requests return `429` |
 
 ```bash
-for i in $(seq 10); do
-  curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/jobs" -H 'content-type: application/json' -d '{}'
-done
+seq 20 | xargs -P 20 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  -X POST "$API/jobs" -H 'content-type: application/json' -d '{}' | sort | uniq -c
 ```
 
-The empty body gets a `400` from the Submit Lambda, so the throttling test starts no jobs. After the size test, run `sam deploy --parameter-overrides MaxAudioMegabytes=500` to restore the limit.
+The requests go out in parallel, because one curl at a time is too slow to exceed 1 request per second. The empty body gets a `400` from the Submit Lambda, so the throttling test starts no jobs. After the size test, run `sam deploy --parameter-overrides MaxAudioMegabytes=500` to restore the limit.
 
 The download tool also refuses audio URLs that are http or that redirect to http. Testing that live needs a feed whose audio URL redirects to http, so the unit test `fetchHttps refuses a redirect to http before requesting it` covers it instead.
 
