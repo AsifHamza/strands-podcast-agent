@@ -1,0 +1,274 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Strands agent on Lambda - podcast download, transcription and summary (demonstration only, no authentication)
+
+Parameters:
+  BedrockModel:
+    Type: String
+    Default: anthropic.claude-sonnet-4-6
+    Description: Bedrock foundation model ID. The functions call its global cross-Region inference profile, global.<this ID>.
+  ApiRateLimit:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Steady-state requests per second allowed on each API route.
+  ApiBurstLimit:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: Burst of requests allowed on each API route.
+  MaxAudioMegabytes:
+    Type: Number
+    Default: 500
+    MinValue: 1
+    MaxValue: 2000
+    Description: Largest episode the agent will download. Amazon Transcribe accepts files up to 2 GB.
+
+Globals:
+  Function:
+    Runtime: nodejs26.x
+    Architectures: [arm64]
+    MemorySize: 1024
+    Timeout: 30
+    Environment:
+      Variables:
+        AUDIO_BUCKET: !Ref AudioBucket
+        JOBS_TABLE: !Ref JobsTable
+
+Resources:
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-sample-data
+            Status: Enabled
+            ExpirationInDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: jobId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: jobId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # No authentication: anyone with the URL can call it. Throttling limits the cost of misuse.
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiRateLimit
+        ThrottlingBurstLimit: !Ref ApiBurstLimit
+
+  # Invoke the model through its global cross-Region inference profile only.
+  # Three statements, as the Bedrock user guide's global cross-Region inference page describes.
+  BedrockInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: GlobalInferenceProfile
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${BedrockModel}'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: InRegionModelThroughProfile
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModel}'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+                bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${BedrockModel}'
+          - Sid: GlobalModelThroughProfile
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: !Sub 'arn:${AWS::Partition}:bedrock:::foundation-model/${BedrockModel}'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: unspecified
+                bedrock:InferenceProfileArn: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/global.${BedrockModel}'
+
+  SubmitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ./
+      Handler: submit.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref PodcastStateMachine
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt JobsTable.Arn
+        - StepFunctionsExecutionPolicy: { StateMachineName: !GetAtt PodcastStateMachine.Name }
+      Events:
+        Submit:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /jobs, Method: POST }
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        Target: es2022
+        Platform: node
+        OutExtension:
+          - .js=.mjs
+        Banner:
+          - js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);
+        EntryPoints:
+          - src/handlers/submit.ts
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ./
+      Handler: status.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt JobsTable.Arn
+      Events:
+        Status:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/jobs/{id}', Method: GET }
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        Target: es2022
+        Platform: node
+        OutExtension:
+          - .js=.mjs
+        Banner:
+          - js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);
+        EntryPoints:
+          - src/handlers/status.ts
+
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ./
+      Handler: agent.handler
+      Timeout: 600
+      Environment:
+        Variables:
+          MODEL_ID: !Sub 'global.${BedrockModel}'
+          MAX_AUDIO_BYTES: !Sub '${MaxAudioMegabytes}000000'
+      Policies:
+        - !Ref BedrockInvokePolicy
+        - Statement:
+            - Sid: UploadAudio
+              Effect: Allow
+              Action: [s3:PutObject, s3:AbortMultipartUpload]
+              Resource: !Sub '${AudioBucket.Arn}/audio/*'
+            # Transcribe reads the audio and writes the transcript with the caller's permissions.
+            - Sid: TranscribeReadsAudio
+              Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub '${AudioBucket.Arn}/audio/*'
+            - Sid: TranscribeListsBucket
+              Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt AudioBucket.Arn
+            - Sid: TranscribeWritesTranscript
+              Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${AudioBucket.Arn}/transcripts/*'
+            # StartTranscriptionJob has no resource type, so it is scoped by its output bucket.
+            - Sid: StartTranscription
+              Effect: Allow
+              Action: transcribe:StartTranscriptionJob
+              Resource: '*'
+              Condition:
+                StringEquals:
+                  transcribe:OutputBucketName: !Ref AudioBucket
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        Target: es2022
+        Platform: node
+        OutExtension:
+          - .js=.mjs
+        Banner:
+          - js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);
+        EntryPoints:
+          - src/handlers/agent.ts
+
+  SummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ./
+      Handler: summary.handler
+      Timeout: 300
+      Environment:
+        Variables:
+          MODEL_ID: !Sub 'global.${BedrockModel}'
+      Policies:
+        - !Ref BedrockInvokePolicy
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub '${AudioBucket.Arn}/transcripts/*'
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Format: esm
+        Target: es2022
+        Platform: node
+        OutExtension:
+          - .js=.mjs
+        Banner:
+          - js=import { createRequire } from 'module'; const require = createRequire(import.meta.url);
+        EntryPoints:
+          - src/handlers/summary.ts
+
+  PodcastStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: statemachine/podcast.asl.json
+      DefinitionSubstitutions:
+        AgentFunctionArn: !GetAtt AgentFunction.Arn
+        SummaryFunctionArn: !GetAtt SummaryFunction.Arn
+        JobsTable: !Ref JobsTable
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref AgentFunction }
+        - LambdaInvokePolicy: { FunctionName: !Ref SummaryFunction }
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt JobsTable.Arn
+            - Effect: Allow
+              Action: transcribe:GetTranscriptionJob
+              Resource: !Sub 'arn:${AWS::Partition}:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/podcast-*'
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the jobs API (no authentication)
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  AudioBucketName:
+    Description: Bucket for downloaded audio and transcripts (objects expire after 7 days)
+    Value: !Ref AudioBucket
+  JobsTableName:
+    Description: DynamoDB table of job records
+    Value: !Ref JobsTable

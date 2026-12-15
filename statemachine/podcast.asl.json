@@ -1,0 +1,319 @@
+{
+  "Comment": "Podcast transcription agent: run the agent, wait for Transcribe, summarise, record the result. The wait loop gives up after 240 polls (2 hours) and marks the job FAILED. TimeoutSeconds is only a backstop: an execution timeout skips MarkFailed.",
+  "TimeoutSeconds": 14400,
+  "StartAt": "MarkRunning",
+  "States": {
+    "MarkRunning": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${JobsTable}",
+        "Key": {
+          "jobId": {
+            "S.$": "$.jobId"
+          }
+        },
+        "UpdateExpression": "SET #s = :s",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":s": {
+            "S": "RUNNING"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "RunAgent"
+    },
+    "RunAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AgentFunctionArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "jobId.$": "$.Payload.jobId",
+        "transcriptionJob.$": "$.Payload.transcriptionJob",
+        "polls": 0
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "ModelThrottledError"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "WaitForTranscript"
+    },
+    "WaitForTranscript": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckTranscript"
+    },
+    "CheckTranscript": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:transcribe:getTranscriptionJob",
+      "Parameters": {
+        "TranscriptionJobName.$": "$.transcriptionJob"
+      },
+      "ResultSelector": {
+        "status.$": "$.TranscriptionJob.TranscriptionJobStatus",
+        "job.$": "$.TranscriptionJob"
+      },
+      "ResultPath": "$.transcribe",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "IsDone"
+    },
+    "IsDone": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.transcribe.status",
+          "StringEquals": "COMPLETED",
+          "Next": "Summarise"
+        },
+        {
+          "Variable": "$.transcribe.status",
+          "StringEquals": "FAILED",
+          "Next": "TranscribeFailed"
+        },
+        {
+          "Variable": "$.polls",
+          "NumericGreaterThanEquals": 240,
+          "Next": "TranscribeTimedOut"
+        }
+      ],
+      "Default": "CountPoll"
+    },
+    "CountPoll": {
+      "Type": "Pass",
+      "Parameters": {
+        "jobId.$": "$.jobId",
+        "transcriptionJob.$": "$.transcriptionJob",
+        "polls.$": "States.MathAdd($.polls, 1)"
+      },
+      "Next": "WaitForTranscript"
+    },
+    "TranscribeFailed": {
+      "Type": "Pass",
+      "Parameters": {
+        "jobId.$": "$.jobId",
+        "error": {
+          "Error": "TranscribeJobFailed",
+          "Cause.$": "$.transcribe.job.FailureReason"
+        }
+      },
+      "Next": "MarkFailed"
+    },
+    "TranscribeTimedOut": {
+      "Type": "Pass",
+      "Parameters": {
+        "jobId.$": "$.jobId",
+        "error": {
+          "Error": "TranscribeTimedOut",
+          "Cause": "The transcription job did not finish within 2 hours"
+        }
+      },
+      "Next": "MarkFailed"
+    },
+    "Summarise": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${SummaryFunctionArn}",
+        "Payload": {
+          "jobId.$": "$.jobId"
+        }
+      },
+      "ResultSelector": {
+        "summary.$": "$.Payload.summary",
+        "truncated.$": "$.Payload.truncated"
+      },
+      "ResultPath": "$.result",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "ModelThrottledError"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "MarkComplete"
+    },
+    "MarkComplete": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${JobsTable}",
+        "Key": {
+          "jobId": {
+            "S.$": "$.jobId"
+          }
+        },
+        "UpdateExpression": "SET #s = :s, summary = :sum, truncated = :t, transcriptKey = :k",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":s": {
+            "S": "COMPLETE"
+          },
+          ":sum": {
+            "S.$": "$.result.summary"
+          },
+          ":t": {
+            "BOOL.$": "$.result.truncated"
+          },
+          ":k": {
+            "S.$": "States.Format('transcripts/{}.json', $.jobId)"
+          }
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "End": true
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${JobsTable}",
+        "Key": {
+          "jobId": {
+            "S.$": "$.jobId"
+          }
+        },
+        "UpdateExpression": "SET #s = :s, errorInfo = :e",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":s": {
+            "S": "FAILED"
+          },
+          ":e": {
+            "S.$": "States.JsonToString($.error)"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "Failed"
+    },
+    "Failed": {
+      "Type": "Fail",
+      "Error": "PodcastJobFailed",
+      "Cause": "See errorInfo on the job record"
+    }
+  }
+}

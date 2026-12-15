@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# SAM build output and local deploy settings (samconfig.toml holds your stack name and region)
+.aws-sam/
+samconfig.toml
+
+# Local environment
+.env
+.env.*
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/
