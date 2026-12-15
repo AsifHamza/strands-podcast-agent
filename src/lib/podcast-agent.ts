@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/client-transcribe'
 import { parseFeed, audioFormat } from './feed.js'
 import { fetchHttps, readTextLimited, assertContentLength, limitedStream } from './http.js'
+import { findDownloadedAudio } from './audio-store.js'
 
 const s3 = new S3Client({})
 const transcribe = new TranscribeClient({})
@@ -48,6 +49,13 @@ export function createPodcastAgent(jobId: string, run: RunState) {
     }),
     callback: async ({ audioUrl }) => {
       if (run.s3Uri) return `The episode is already downloaded to ${run.s3Uri}.`
+      // On a Step Functions retry, reuse audio that an earlier attempt finished downloading.
+      const stored = await findDownloadedAudio(s3, BUCKET, jobId)
+      if (stored) {
+        run.s3Uri = stored.s3Uri
+        run.mediaFormat = stored.mediaFormat
+        return `The episode is already downloaded to ${run.s3Uri}.`
+      }
       // Podcast audio is usually served from a CDN on a different host to the feed,
       // so this sample does not pin the host. Add an allow-list for production.
       const res = await fetchHttps(audioUrl, { timeoutMs: DOWNLOAD_TIMEOUT_MS })

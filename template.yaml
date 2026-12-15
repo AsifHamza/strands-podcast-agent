@@ -182,11 +182,12 @@ Resources:
               Action: [s3:PutObject, s3:AbortMultipartUpload]
               Resource: !Sub '${AudioBucket.Arn}/audio/*'
             # Transcribe reads the audio and writes the transcript with the caller's permissions.
+            # The download tool also lists audio/ to reuse a file that an earlier attempt downloaded.
             - Sid: TranscribeReadsAudio
               Effect: Allow
               Action: s3:GetObject
               Resource: !Sub '${AudioBucket.Arn}/audio/*'
-            - Sid: TranscribeListsBucket
+            - Sid: ListAudio
               Effect: Allow
               Action: s3:ListBucket
               Resource: !GetAtt AudioBucket.Arn
